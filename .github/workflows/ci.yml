@@ -51,10 +51,19 @@ jobs:
   test-sdk-majors:
     runs-on: ubuntu-latest
     strategy:
+      # Each leg is a different SDK behaviour, not a retry of the same one:
+      # one failing says nothing about the others, so let every leg report.
+      fail-fast: false
       matrix:
         include:
           - mcp-version: "mcp>=1.24,<2"
             http-version: "httpx>=0.28,<0.29"
+          # The last 1.x release that leaves redirects to httpx. Without this
+          # leg the httpx-follows redirect tests run only through whatever the
+          # lockfile pins, and skip silently once it moves past 2.0.x.
+          - mcp-version: "mcp==1.29.1"
+            http-version: "httpx>=0.28,<0.29"
+            expect-httpx-follows: true
           - mcp-version: "mcp>=2,<3"
             http-version: "httpx2>=2.5,<3"
     steps:
@@ -69,6 +78,12 @@ jobs:
 
       - name: Resolve latest supported SDK and HTTP client
         run: uv pip install --upgrade "${{ matrix.mcp-version }}" "${{ matrix.http-version }}"
+
+      # Otherwise a backport would flip this leg to the SDK-follows tests and
+      # the httpx-follows ones would stop running without anything failing.
+      - name: Check this leg still leaves redirects to httpx
+        if: matrix.expect-httpx-follows
+        run: uv run --no-sync python -c "from uc_mcp_proxy import _compat; assert _compat.sdk_redirect_follower is None, 'this SDK now follows redirects itself; pick another leg'"
 
       - name: Run unit tests
         run: uv run --no-sync pytest -m unit
