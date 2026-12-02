@@ -708,6 +708,10 @@ DIAGNOSED_SWALLOW_CASES = {
         "g", [make_status_error(), make_proxy_fatal_error()]
     ),
     "nested_group": lambda: _BaseExceptionGroup("g", [_BaseExceptionGroup("h", [make_status_error()])]),
+    # mcp 2.x + anyio >= 4.16: the SDK's in-flight POST task raises this at
+    # teardown, after the hook has already diagnosed the failure it carried.
+    "group_of_sdk_teardown_closed": lambda: _BaseExceptionGroup("g", [anyio.ClosedResourceError()]),
+    "group_of_status_and_closed": lambda: _BaseExceptionGroup("g", [make_status_error(), anyio.ClosedResourceError()]),
 }
 
 DIAGNOSED_RERAISE_CASES = {
@@ -719,6 +723,12 @@ DIAGNOSED_RERAISE_CASES = {
     "group_with_runtime_error": lambda: _BaseExceptionGroup("g", [make_status_error(), RuntimeError("boom")]),
     "group_with_cancelled": lambda: _BaseExceptionGroup("g", [make_status_error(), asyncio.CancelledError()]),
     "empty_group": lambda: _EmptyGroupStub(),
+    # Only the closed-stream echo is tolerated, not its sibling: a receiver
+    # that went away mid-send is not the teardown shape and is not accepted.
+    "group_of_broken_resource": lambda: _BaseExceptionGroup("g", [anyio.BrokenResourceError()]),
+    "group_with_closed_and_runtime_error": lambda: _BaseExceptionGroup(
+        "g", [anyio.ClosedResourceError(), RuntimeError("boom")]
+    ),
 }
 
 

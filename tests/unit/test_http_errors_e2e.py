@@ -666,6 +666,54 @@ async def test_same_origin_redirect_loop_is_diagnosed(monkeypatch, mock_workspac
     assert "Traceback" not in capsys.readouterr().err
 
 
+async def test_client_hangup_with_a_request_in_flight_exits_cleanly(monkeypatch, mock_workspace_client):
+    """stdin closes while a tool call is still waiting on the server: no error escapes.
+
+    The counterpart that keeps ``is_only_diagnosed_errors``' tolerance of the
+    SDK's teardown ``ClosedResourceError`` narrow. On mcp 2.x with anyio >= 4.16
+    that error escapes after a *diagnosed* failure, because the in-flight POST
+    is still trying to deliver its answer. Here, with nothing diagnosed, the
+    SDK cancels that POST first, so there is nothing to tolerate -- and if that
+    ever changes, this test says so instead of a traceback on every hang-up.
+    """
+    release = anyio.Event()
+
+    class _HeldTransport(_ScriptedTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await request.aread()
+            self.requests.append(request)
+            if request.method == "DELETE":
+                return httpx.Response(200)
+            if _is_initialize(request):
+                return _initialize_ok()
+            if b'"tools/list"' in request.content:
+                await release.wait()
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": 2, "result": {"tools": []}})
+            return httpx.Response(202)
+
+    proxy = _Proxy(None)
+    proxy.transport = _HeldTransport(None)
+    proxy.install(monkeypatch, mock_workspace_client)
+    with anyio.fail_after(TIMEOUT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(proxy._run, URL)
+            await proxy._reporter_ready.wait()
+            await proxy.send(_initialize())
+            await proxy.receive()
+            await proxy.send(_initialized_notification())
+            await proxy.send(_request("tools/list", 2))
+            while not any(b'"tools/list"' in r.content for r in proxy.transport.requests):
+                await anyio.sleep(0.01)
+            await proxy.close()
+            await anyio.sleep(0.05)
+            release.set()
+            await proxy.finished.wait()
+
+    assert proxy.error is None
+    assert proxy.exit is None
+    assert proxy.aborted == []
+
+
 # ---------------------------------------------------------------------------
 # 14. stdout belongs to JSON-RPC framing
 # ---------------------------------------------------------------------------

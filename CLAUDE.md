@@ -117,6 +117,15 @@ Three details in there are easy to get wrong:
   --url".** That advice puts the credential on the wire in cleartext. Suggest
   the https form instead.
 
+**mcp 2.x on anyio ≥ 4.16 adds a teardown echo.** anyio 4.16 wakes a sender
+blocked on a stream that gets closed, raising `ClosedResourceError`. mcp 2.x
+answers a failed POST by sending a JSON-RPC error into its read stream, and its
+`post_writer` closes that stream on exit. So after a failure the hook has
+already diagnosed, the in-flight POST task raises out of the SDK's task group.
+`is_only_diagnosed_errors` accepts that leaf, and only behind the `diagnosed`
+check. A client hang-up with a request in flight does not reach it, because the
+SDK cancels the POST first; a test pins that.
+
 The follow decision itself asks the SDK's own `next_request_within_origin`
 (`_compat.sdk_redirect_follower`), so the two rules cannot drift. It has to
 rebuild the redirect target itself, because httpx runs response hooks *before*
