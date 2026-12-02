@@ -28,12 +28,14 @@ from uc_mcp_proxy.app_discovery import (
 )
 from uc_mcp_proxy.auth import _preflight_authenticate
 from uc_mcp_proxy.errors import (
+    MAX_REDIRECTS,
     HttpErrorReporter,
     arm_retry,
     guard_forwarded_token,
     is_only_diagnosed_errors,
     scrub_body,
     set_remediation,
+    silence_sdk_redirect_warnings,
     stamp_role,
 )
 from uc_mcp_proxy.token_exchange import ExchangeConfig, ExchangedToken, TokenExchangeError, exchange_pat
@@ -378,7 +380,14 @@ def _build_http_client(
     ``verify_ssl``: httpx ignores ``verify`` when a transport is supplied.
     """
     return httpx.AsyncClient(
+        # Honoured only by SDKs that leave redirects to httpx. mcp 1.30+ (and
+        # 2.x after 2.0.0) pass ``follow_redirects=False`` on every send and
+        # follow same-origin, method-preserving hops themselves; the response
+        # hook diagnoses any redirect they refuse (``errors.unfollowed_redirect``).
         follow_redirects=True,
+        # Explicit so it is the very budget ``unfollowed_redirect`` counts
+        # against: an SDK that follows itself stops at ``client.max_redirects``.
+        max_redirects=MAX_REDIRECTS,
         verify=verify_ssl,
         timeout=httpx.Timeout(30.0, read=300.0),
         auth=auth,
@@ -618,6 +627,9 @@ async def run(
     else:
         client = _preflight_authenticate(profile, auth_type)
     resolved_url = _resolve_url(url, client)
+    # The hook diagnoses an unfollowed redirect with the location scrubbed; the
+    # SDK's own warning about it would print the same location unscrubbed.
+    silence_sdk_redirect_warnings()
     # Built before the auth object, which needs its ``report_fatal`` as the
     # channel for a failure that has no server response behind it.
     reporter = HttpErrorReporter(

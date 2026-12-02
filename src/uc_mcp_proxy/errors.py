@@ -17,19 +17,30 @@ Failures are classified by *session role*, not by HTTP verb. The proxy sets
 ``follow_redirects=True``, and httpx rewrites POST to GET on 301/302/303, so
 by the time a response hook runs the verb may no longer describe what the
 request was for. ``stamp_role`` records the role on the way out instead.
+
+Newer SDKs (mcp 1.30+, and 2.x after 2.0.0) no longer let httpx follow
+redirects at all: they follow one themselves only while it stays on the
+endpoint's origin and keeps the method, and hand any other redirect back as the
+final response. A 3xx is then a failure that never reaches the ``>= 400`` path,
+so ``unfollowed_redirect`` picks those out for diagnosis. On older SDKs it
+answers None for everything and httpx follows as before.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
+import logging
 import re
 import sys
 import unicodedata
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import anyio
 
+from uc_mcp_proxy import _compat
 from uc_mcp_proxy._compat import httpx
 
 
@@ -53,6 +64,15 @@ class ProxyFatalError(Exception):
 _BODY_SNIPPET_LIMIT = 500
 #: Reason phrases are a handful of words; h11 would allow 16 KiB of them.
 _REASON_LIMIT = 80
+#: Cap on a redirect location printed in a headline. Applied after scrubbing,
+#: never before, for the reason ``scrub_body`` gives.
+_LOCATION_LIMIT = 200
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+#: The proxy's client sets this explicitly, so the budget the SDK enforces
+#: (``client.max_redirects``) and the one ``unfollowed_redirect`` counts
+#: against cannot differ. httpx's own default.
+MAX_REDIRECTS = 20
+_HOPS_KEY = "uc_mcp_redirect_hops"
 _BODY_READ_TIMEOUT = 5.0
 _ROLE_KEY = "uc_mcp_role"
 #: The origin of the first hop, so a redirect that leaves it can be detected.
@@ -209,6 +229,130 @@ async def guard_forwarded_token(request: httpx.Request) -> None:
         origin = (request.url.scheme, request.url.host, request.url.port)
         if request.extensions.setdefault(_ORIGIN_KEY, origin) == origin:
             request.headers.update(carried)
+
+
+def _redirect_target(response: httpx.Response) -> httpx.Request | None:
+    """The request httpx would build to follow ``response``, or None if it is not a redirect.
+
+    Needed because httpx runs response hooks *before* it sets
+    ``response.next_request``, so a hook cannot read the target off the
+    response. Mirrors httpx's ``_redirect_method`` and ``_redirect_url`` -- the
+    method and the URL are what the SDK's follow rule looks at -- and a
+    differential test pins it to the real thing.
+    """
+    if response.status_code not in _REDIRECT_STATUSES or "location" not in response.headers:
+        return None
+    request = response.request
+    method = request.method
+    status = response.status_code
+    if status == 303 and method != "HEAD":
+        method = "GET"
+    if status == 302 and method != "HEAD":
+        method = "GET"
+    if status == 301 and method == "POST":
+        method = "GET"
+    try:
+        url = httpx.URL(response.headers["location"])
+        if url.scheme and not url.host:
+            url = url.copy_with(host=request.url.host)
+        if url.is_relative_url:
+            url = request.url.join(url)
+        # Not cosmetic: ``copy_with`` re-normalises, which drops an explicit
+        # default port and so can change the origin the SDK compares.
+        if request.url.fragment and not url.fragment:
+            url = url.copy_with(fragment=request.url.fragment)
+    except httpx.InvalidURL:
+        # httpx refuses the same header when it builds the next request, so the
+        # failure surfaces from httpx itself; there is no location to report.
+        return None
+    return httpx.Request(method, url)
+
+
+@dataclasses.dataclass(frozen=True)
+class UnfollowedRedirect:
+    """A redirect the SDK handed back as the answer instead of following it."""
+
+    location: httpx.URL
+    #: True when the SDK would have followed this hop but its redirect budget
+    #: (the client's ``max_redirects``) had run out.
+    exhausted: bool = False
+
+
+def unfollowed_redirect(response: httpx.Response) -> UnfollowedRedirect | None:
+    """The redirect ``response`` makes, if the installed SDK will not follow it.
+
+    None for anything that is not a redirect, for a redirect the SDK will
+    follow, and for every response on an SDK that leaves following to httpx --
+    there the proxy's ``follow_redirects=True`` still applies, and a 3xx is an
+    intermediate hop rather than an answer.
+
+    The follow decision is the SDK's own predicate, handed a stand-in for the
+    response that carries the target httpx has not attached yet. The SDK also
+    stops following once ``max_redirects`` hops have been taken, which no
+    single response shows; the hop count is carried forward in the request's
+    extensions, which httpx copies into the next hop only *after* this hook.
+    """
+    follower = _compat.sdk_redirect_follower
+    if follower is None:
+        return None
+    target = _redirect_target(response)
+    if target is None:
+        return None
+    if follower(SimpleNamespace(request=response.request, next_request=target)) is None:
+        return UnfollowedRedirect(target.url)
+    hops = response.request.extensions.get(_HOPS_KEY, 0)
+    if hops >= MAX_REDIRECTS:
+        return UnfollowedRedirect(target.url, exhausted=True)
+    response.request.extensions[_HOPS_KEY] = hops + 1
+    return None
+
+
+#: The logger the SDK's streamable-HTTP transport writes to (``__name__`` there).
+SDK_TRANSPORT_LOGGER = "mcp.client.streamable_http"
+
+
+class _UnfollowedRedirectLogFilter(logging.Filter):
+    """Drop the SDK's own warning about a redirect it did not follow.
+
+    The proxy configures no logging, so a WARNING reaches stderr through
+    ``logging.lastResort`` -- printing the location *unscrubbed*, on the line
+    next to the proxy's scrubbed diagnosis of the same redirect, which defeats
+    that scrub. Every such warning has a diagnosis behind it: the hook sees the
+    same response first, and the cases it skips (teardown, an unparseable
+    location) are ones the SDK has no location to log for either.
+
+    Matched on the SDK's wording, so it fails *open*: if a later SDK rephrases
+    the warning it prints again, as it did before this filter existed.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            return "not followed" not in record.getMessage()
+        except Exception:
+            return True
+
+
+_REDIRECT_LOG_FILTER = _UnfollowedRedirectLogFilter()
+
+
+def silence_sdk_redirect_warnings() -> None:
+    """Install ``_UnfollowedRedirectLogFilter`` on the SDK transport logger. Idempotent."""
+    logger = logging.getLogger(SDK_TRANSPORT_LOGGER)
+    if _REDIRECT_LOG_FILTER not in logger.filters:
+        logger.addFilter(_REDIRECT_LOG_FILTER)
+
+
+def _shown_location(location: httpx.URL) -> str:
+    """``location`` as it may be printed: origin plus *decoded* path, nothing else.
+
+    Userinfo, query and fragment are dropped -- the SDK drops them from its own
+    message for the same reason: they carry state that does not belong in a log
+    line. The path is the decoded one because ``scrub_body`` has to see the
+    characters a server could hide a credential behind: in percent-encoded form
+    an invisible separator is just ``%E2%80%8B``, which survives the strip and
+    defeats the redactor exactly as the raw character would.
+    """
+    return f"{location.scheme}://{location.netloc.decode('ascii')}{location.path}"
 
 
 def arm_retry(request: httpx.Request, *, armed: bool) -> None:
@@ -457,9 +601,14 @@ class HttpErrorReporter:
         if self.shutting_down:
             return
         # Must come before anything that touches the body: reading a 2xx here
-        # would consume the SSE stream and silently break the proxy.
+        # would consume the SSE stream and silently break the proxy. A redirect
+        # the SDK will not follow is the one sub-400 status that is an answer
+        # rather than a hop; deciding that reads only the status and headers.
+        redirect: UnfollowedRedirect | None = None
         if response.status_code < 400:
-            return
+            redirect = unfollowed_redirect(response)
+            if redirect is None:
+                return
         role = response.request.extensions.get(_ROLE_KEY, ROLE_REQUEST)
         # Defense in depth, and unreachable today: the SDK only issues DELETE
         # from ``terminate_session`` during teardown, by which point the
@@ -489,9 +638,14 @@ class HttpErrorReporter:
             return
 
         try:
-            snippet = await self._read_snippet(response)
             fatal = role == ROLE_REQUEST
-            message = self._format(response, snippet, fatal=fatal)
+            if redirect is not None:
+                # No body snippet: a redirect body is a "moved" page at best,
+                # and the location in the headline is the useful part.
+                message = self._format_redirect(response, redirect, fatal=fatal)
+            else:
+                snippet = await self._read_snippet(response)
+                message = self._format(response, snippet, fatal=fatal)
         except Exception:
             # Fall back to a message built only from values we already hold, so
             # a formatting bug degrades to a terse diagnosis rather than to the
@@ -573,6 +727,84 @@ class HttpErrorReporter:
         lines.append(advice)
         lines.append(self._disposition(fatal=fatal))
         return "\n".join(lines)
+
+    def _format_redirect(self, response: httpx.Response, redirect: UnfollowedRedirect, *, fatal: bool) -> str:
+        """Diagnose a redirect the SDK refused to follow.
+
+        The location is server-authored, exactly like the reason phrase, so it
+        goes through the same scrub, on its decoded form (``_shown_location``).
+        """
+        secrets = self._secrets(response.request)
+        reason = scrub_reason(response.reason_phrase or "", secrets)
+        location = redirect.location
+        where = scrub_body(_shown_location(location), secrets)[:_LOCATION_LIMIT]
+        lines = [
+            f"uc-mcp-proxy: the remote MCP server redirected this request to {where} "
+            f"(HTTP {response.status_code} {reason}), which the MCP SDK does not follow.",
+            f"  url:       {self.url}",
+            f"  profile:   {self.profile}",
+            f"  auth_type: {self.auth_type}",
+            self._redirect_advice(response, redirect),
+        ]
+        if fatal:
+            lines.append(self._disposition(fatal=True))
+        else:
+            # Not the generic stream wording: the SDK does not retry a stream it
+            # was redirected away from, so "retried a bounded number of times"
+            # would be false.
+            lines.append(
+                "The proxy will keep running without this background stream; the SDK does not "
+                "retry it, so server-initiated messages will not arrive for the rest of this session."
+            )
+        return "\n".join(lines)
+
+    def _redirect_advice(self, response: httpx.Response, redirect: UnfollowedRedirect) -> str:
+        """Say why the SDK refused, most specific reason first.
+
+        The order matters for one case above all: an https-to-http hop on the
+        same host is the classic TLS-terminating-proxy redirect, and the only
+        safe advice is the https form. Telling the user to pass the location as
+        ``--url`` would put the credential on the wire in cleartext.
+        """
+        sent = response.request.url
+        location = redirect.location
+        if redirect.exhausted:
+            return (
+                f"The server kept redirecting: the MCP SDK stops after {MAX_REDIRECTS} redirects. "
+                "This is a server-side redirect loop, not an authentication failure."
+            )
+        if sent.scheme == "https" and location.scheme == "http":
+            if location.host == sent.host:
+                upgraded = scrub_body(_shown_location(location.copy_with(scheme="https")), [])[:_LOCATION_LIMIT]
+                return (
+                    "It would downgrade this HTTPS endpoint to plain HTTP, so nothing was sent there. "
+                    "The server is likely behind a TLS-terminating proxy, often combined with a "
+                    f"trailing-slash difference: try --url {upgraded}. Never pass an http:// URL, "
+                    "which would send the credential in cleartext."
+                )
+            return (
+                "It would downgrade this HTTPS endpoint to plain HTTP on another host, so nothing "
+                "was sent there. Never pass an http:// URL, which would send the credential in cleartext."
+            )
+        if location.host != sent.host or location.port != sent.port:
+            return (
+                "The MCP SDK follows only redirects that stay on the endpoint's origin, so nothing "
+                "was sent there. A redirect to a sign-in page usually means the server did not "
+                f"accept the credential for profile {self.profile!r}; otherwise, if that is the "
+                "intended MCP endpoint, pass it as --url."
+            )
+        if location.userinfo and location.userinfo != sent.userinfo:
+            return (
+                "The redirect location embeds its own credentials (user:password@), which the MCP "
+                "SDK refuses to follow. This is a server misconfiguration."
+            )
+        target = _redirect_target(response)
+        if target is not None and target.method != response.request.method:
+            return (
+                "The MCP SDK follows a redirect only when it keeps the request method (307 or 308 "
+                "for a POST). If that is the intended MCP endpoint, pass it as --url."
+            )
+        return "The MCP SDK follows only redirects that keep the endpoint's origin and the request method."
 
     def _diagnose(self, response: httpx.Response) -> tuple[str, str]:
         """Return ``(headline, remediation)`` for this status.

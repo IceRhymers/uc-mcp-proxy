@@ -35,6 +35,7 @@ from mcp.shared.message import SessionMessage
 from tests.conftest import FAKE_PAT
 from tests.support import httpx, session_message
 from uc_mcp_proxy import __main__ as main
+from uc_mcp_proxy import _compat
 from uc_mcp_proxy.errors import HttpErrorReporter, _leaves
 
 pytestmark = [pytest.mark.unit, pytest.mark.anyio]
@@ -50,6 +51,20 @@ CLIENT_ID = "00000000-1111-2222-3333-444444444444"
 SESSION_ID = "session-secret-0f1e2d"
 PROTOCOL_VERSION = "2025-06-18"
 TIMEOUT = 10
+
+#: mcp 1.30+ (and 2.x after 2.0.0) send every transport request with redirect
+#: following off and follow only same-origin, method-preserving redirects
+#: themselves. A test that walks a cross-origin or POST-to-GET hop can only
+#: observe that hop on an SDK that still lets httpx follow.
+SDK_FOLLOWS_REDIRECTS = _compat.sdk_redirect_follower is not None
+httpx_follows = pytest.mark.skipif(
+    SDK_FOLLOWS_REDIRECTS,
+    reason="this MCP SDK follows redirects itself and never takes this hop",
+)
+sdk_follows = pytest.mark.skipif(
+    not SDK_FOLLOWS_REDIRECTS,
+    reason="this MCP SDK leaves redirects to httpx",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +465,7 @@ async def test_teardown_delete_401_is_silent_and_exits_zero(monkeypatch, mock_wo
 # ---------------------------------------------------------------------------
 
 
+@httpx_follows
 async def test_redirected_post_stays_request_role_and_exits(monkeypatch, mock_workspace_client, capsys):
     """POST -> 302 -> 401 stays fatal even though httpx rewrites POST to GET.
 
@@ -520,6 +536,133 @@ async def test_redirected_get_stream_stays_stream_role(monkeypatch, mock_workspa
     assert "The proxy will keep running" in message
     assert "Exiting." not in message
 
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@sdk_follows
+async def test_unfollowed_post_redirect_is_diagnosed_and_exits(monkeypatch, mock_workspace_client, capsys):
+    """POST -> 302 on an SDK that follows redirects itself: one diagnosis, then exit.
+
+    The counterpart of the two tests above for mcp 1.30+ and later 2.x. The
+    SDK never takes the hop -- it would turn the POST into a bodyless GET --
+    and hands the 302 back as the answer. Left to itself, 1.30 raises it out
+    of a task group as a traceback and 2.x converts it into a JSON-RPC error;
+    neither diagnoses it or exits, and both log the location unscrubbed.
+    """
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if str(request.url) == URL:
+            return httpx.Response(302, headers={"location": REDIRECT_URL})
+        return httpx.Response(500, json={"error": "the redirect target must never be reached"})
+
+    with anyio.fail_after(TIMEOUT):
+        async with _running(responder, monkeypatch, mock_workspace_client) as proxy:
+            await proxy.send(_initialize())
+            await proxy.finished.wait()
+
+    assert [str(r.url) for r in proxy.transport.requests if r.method != "DELETE"] == [URL]
+    assert proxy.error is None
+    assert proxy.exit is not None, "an unfollowed request-role redirect must exit"
+    assert proxy.exit.code == 1
+
+    assert proxy.reporter is not None
+    (message,) = proxy.reporter.emitted
+    assert f"redirected this request to {REDIRECT_URL}" in message
+    assert "HTTP 302" in message
+    assert message.endswith("Exiting.")
+
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@sdk_follows
+async def test_same_origin_307_is_followed_and_not_reported(monkeypatch, mock_workspace_client, capsys):
+    """A 307 keeps the method and the origin, so the SDK follows it and nothing is diagnosed."""
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if str(request.url) == URL:
+            return httpx.Response(307, headers={"location": REDIRECT_URL})
+        if _is_initialize(request):
+            return _initialize_ok()
+        return httpx.Response(202)
+
+    with anyio.fail_after(TIMEOUT):
+        async with _running(responder, monkeypatch, mock_workspace_client) as proxy:
+            await proxy.send(_initialize())
+            await proxy.receive()
+
+    posts = [str(r.url) for r in proxy.transport.requests if r.method == "POST"]
+    assert posts[:2] == [URL, REDIRECT_URL], "the 307 was not followed"
+    assert proxy.exit is None
+    assert proxy.error is None
+    assert proxy.reporter is not None
+    assert proxy.reporter.emitted == []
+    assert capsys.readouterr().err == ""
+
+
+@sdk_follows
+async def test_unfollowed_get_stream_redirect_warns_and_keeps_running(
+    monkeypatch, mock_workspace_client, capsys, caplog
+):
+    """A cross-origin 302 on the background stream is diagnosed once and is not fatal.
+
+    Only the proxy's scrubbed line may name the location: the SDK logs its own
+    warning for this redirect, unscrubbed, and ``run()`` filters it out.
+    """
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(302, headers={"location": FOREIGN_URL})
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if _is_initialize(request):
+            return _initialize_ok()
+        return httpx.Response(202)
+
+    with anyio.fail_after(TIMEOUT):
+        async with _running(responder, monkeypatch, mock_workspace_client) as proxy:
+            await proxy.send(_initialize())
+            await proxy.receive()
+            await proxy.send(_initialized_notification())
+            assert proxy.reporter is not None
+            await proxy.reporter.wait_for_report()
+            assert proxy.exit is None, "an unfollowed stream redirect must not terminate the proxy"
+
+    assert proxy.exit is None
+    assert proxy.aborted == []
+    assert proxy.error is None
+    assert all(r.url.host != "elsewhere.example.net" for r in proxy.transport.requests)
+
+    (message,) = proxy.reporter.emitted
+    assert FOREIGN_URL in message
+    assert "nothing was sent there" in message
+    assert "keep running" in message
+    assert "does not retry" in message
+    assert not [r for r in caplog.records if "not followed" in r.getMessage()], "the SDK's unscrubbed line leaked"
+
+
+@sdk_follows
+async def test_same_origin_redirect_loop_is_diagnosed(monkeypatch, mock_workspace_client, capsys):
+    """A followable 307 loop exhausts the SDK's budget; that last 307 is the answer, and it is diagnosed."""
+    hop = itertools.count()
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        return httpx.Response(307, headers={"location": f"/mcp/{next(hop)}"})
+
+    with anyio.fail_after(TIMEOUT):
+        async with _running(responder, monkeypatch, mock_workspace_client) as proxy:
+            await proxy.send(_initialize())
+            await proxy.finished.wait()
+
+    assert proxy.exit is not None
+    assert proxy.reporter is not None
+    (message,) = proxy.reporter.emitted
+    assert "redirect loop" in message
     assert "Traceback" not in capsys.readouterr().err
 
 
@@ -747,6 +890,7 @@ async def test_second_401_exits_with_the_exchange_remediation(monkeypatch, mock_
 # ---------------------------------------------------------------------------
 
 
+@httpx_follows
 async def test_redirected_exchange_401_is_suppressed_then_diagnosed(monkeypatch, mock_workspace_client_pat, capsys):
     """POST -> 302 -> 401, retried, -> 302 -> 401 still ends in one diagnosis.
 
@@ -787,6 +931,49 @@ async def test_redirected_exchange_401_is_suppressed_then_diagnosed(monkeypatch,
     assert proxy.transport.methods == ["POST", "GET", "POST", "GET"]
     assert proxy.exit is not None, "the second 401 must still be diagnosed through a redirect"
     assert proxy.exit.code == 1
+
+    err = capsys.readouterr().err
+    assert err.count("refreshing and retrying once") == 1
+    assert err.count("rejected your credentials") == 1
+    assert "Traceback" not in err
+
+
+@sdk_follows
+async def test_followed_redirect_exchange_401_is_suppressed_then_diagnosed(
+    monkeypatch, mock_workspace_client_pat, capsys
+):
+    """POST -> 307 -> 401, retried, -> 401 still ends in one diagnosis on an SDK that follows itself.
+
+    The silent-hang guard above, for mcp 1.30+ and later 2.x. Here each hop is
+    a separate ``client.send`` through the auth flow, so the 401 lands on the
+    rebuilt hop and the retry re-sends that hop rather than re-walking the
+    chain. What must not change: one suppression, one diagnosis, an exit.
+    """
+    exchange = _ExchangeTransport(_minting_exchange())
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        if str(request.url) == URL:
+            return httpx.Response(307, headers={"location": REDIRECT_URL})
+        return httpx.Response(401, json={"error": "refused after redirect"})
+
+    with anyio.fail_after(TIMEOUT):
+        async with _running(
+            responder,
+            monkeypatch,
+            mock_workspace_client_pat,
+            client_id=CLIENT_ID,
+            exchange_transport=exchange,
+        ) as proxy:
+            await proxy.send(_initialize())
+            await proxy.finished.wait()
+
+    posts = [str(r.url) for r in proxy.transport.requests if r.method == "POST"]
+    assert posts == [URL, REDIRECT_URL, REDIRECT_URL]
+    assert proxy.exit is not None, "the second 401 must still be diagnosed through a redirect"
+    assert proxy.exit.code == 1
+    assert exchange.count == 2, "the retry must re-mint the exchanged token"
 
     err = capsys.readouterr().err
     assert err.count("refreshing and retrying once") == 1
@@ -1006,6 +1193,7 @@ async def test_non_pat_profile_still_forwards_the_token(monkeypatch, mock_worksp
     assert first.headers["x-forwarded-access-token"] == BEARER_TOKEN
 
 
+@httpx_follows
 async def test_pat_never_survives_a_cross_origin_redirect(monkeypatch, mock_workspace_client_pat):
     """A redirect to a foreign origin carries no PAT, in any header.
 
@@ -1034,6 +1222,7 @@ async def test_pat_never_survives_a_cross_origin_redirect(monkeypatch, mock_work
         assert "x-forwarded-access-token" not in request.headers
 
 
+@httpx_follows
 async def test_oauth_token_never_survives_a_cross_origin_redirect(monkeypatch, mock_workspace_client):
     """A redirect off the target origin strips the forwarded token for EVERY auth type.
 
@@ -1069,6 +1258,82 @@ async def test_oauth_token_never_survives_a_cross_origin_redirect(monkeypatch, m
     for request in foreign:
         assert "x-forwarded-access-token" not in request.headers
         assert BEARER_TOKEN not in "".join(request.headers.values())
+
+
+@sdk_follows
+@pytest.mark.parametrize("workspace", ["mock_workspace_client", "mock_workspace_client_pat"])
+async def test_cross_origin_redirect_never_reaches_the_foreign_host(workspace, request, monkeypatch, capsys):
+    """On an SDK that follows redirects itself, a cross-origin hop is never even attempted.
+
+    The two tests above cannot observe anything there -- there is no foreign
+    request to inspect -- so this pins the stronger property instead, and that
+    the refusal is still diagnosed rather than surfacing as a traceback.
+    """
+    workspace_client = request.getfixturevalue(workspace)
+
+    def responder(req: httpx.Request) -> httpx.Response:
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        if str(req.url) == URL:
+            return httpx.Response(302, headers={"location": FOREIGN_URL})
+        return httpx.Response(200, json={"error": "a foreign host must never be contacted"})
+
+    with anyio.fail_after(TIMEOUT):
+        async with _running(responder, monkeypatch, workspace_client) as proxy:
+            await proxy.send(_initialize())
+            await proxy.finished.wait()
+
+    assert proxy.transport.requests, "nothing was sent; this test guards nothing"
+    assert {r.url.host for r in proxy.transport.requests} == {"example.com"}
+    assert proxy.exit is not None
+    assert proxy.reporter is not None
+    (message,) = proxy.reporter.emitted
+    assert FOREIGN_URL in message
+    assert "nothing was sent there" in message
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("workspace", ["mock_workspace_client", "mock_workspace_client_pat"])
+async def test_proxy_client_strips_credentials_on_a_cross_origin_hop(workspace, request, monkeypatch):
+    """The guard, tested on the proxy's own client with httpx following -- on every SDK.
+
+    ``guard_forwarded_token`` is a property of the client ``_build_http_client``
+    builds, not of the SDK. The e2e tests above reach it only on SDKs that
+    still let httpx follow, so this drives the client directly: whatever SDK is
+    installed, a hop to a foreign origin carries no credential in any header.
+    """
+    workspace_client = request.getfixturevalue(workspace)
+    # httpx follows here, as it does under an SDK that leaves redirects to it.
+    # Tell the reporter so, or on a newer SDK it reads the 302 as one the SDK
+    # refused and prints a fatal diagnosis for a hop that was in fact taken.
+    monkeypatch.setattr(_compat, "sdk_redirect_follower", None)
+    transport = _ScriptedTransport(
+        lambda req: (
+            httpx.Response(302, headers={"location": FOREIGN_URL})
+            if req.url.host == "example.com"
+            else httpx.Response(200)
+        )
+    )
+    reporter = HttpErrorReporter(url=URL, profile="p", auth_type="a")
+    auth = main.DatabricksAuth(workspace_client)
+
+    async with main._build_http_client(auth=auth, verify_ssl=True, reporter=reporter, transport=transport) as client:
+        await client.post(URL, json={}, headers={"mcp-session-id": SESSION_ID})
+    assert not reporter.fatal.is_set()
+
+    first, *rest = transport.requests
+    foreign = [r for r in rest if r.url.host == "elsewhere.example.net"]
+    assert first.url.host == "example.com"
+    assert first.headers["mcp-session-id"] == SESSION_ID, "the header really is sent to the intended origin"
+    assert first.headers["authorization"], "the credential really is sent to the intended origin"
+    assert foreign, "httpx did not follow the cross-origin hop; this test guards nothing"
+    for hop in foreign:
+        carried = "".join(hop.headers.values())
+        assert "x-forwarded-access-token" not in hop.headers
+        assert "mcp-session-id" not in hop.headers
+        assert "authorization" not in hop.headers
+        assert BEARER_TOKEN not in carried
+        assert FAKE_PAT not in carried
 
 
 # ---------------------------------------------------------------------------
