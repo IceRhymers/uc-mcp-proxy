@@ -91,6 +91,38 @@ request was for. `stamp_role` records the role on the way out.
 > The proxy exits when the server refuses a request it actually needed to make.
 > It warns and keeps going when the server refuses a background stream.
 
+**Who follows redirects depends on the SDK version.** Up to mcp 1.29 and 2.0.x,
+httpx follows them under the client's `follow_redirects=True`, a 3xx is only a
+hop, and the POST-to-GET rewrite above is real. From mcp 1.30 on, and in 2.x
+after 2.0.0, the SDK sends every request with following off and follows a
+redirect only while it stays on the same origin and keeps the method. It hands
+any other redirect back as the final answer: 1.30 raises it from a task group
+(a traceback), and 2.x turns it into a JSON-RPC error. Neither gives a
+diagnosis; both log a WARNING naming the location *unscrubbed*, which reaches
+stderr through `logging.lastResort` because the proxy configures no logging.
+`unfollowed_redirect` picks out those 3xx responses so `_report` diagnoses them
+like a refusal, and `run()` installs a filter that drops the SDK's "not
+followed" warning. The filter matches the SDK's wording, so it fails open: if
+the SDK rephrases the warning, the unscrubbed line comes back.
+
+Three details in there are easy to get wrong:
+
+- **The printed location is the *decoded* path.** `httpx.URL` percent-encodes,
+  and in encoded form an invisible separator is `%E2%80%8B`, which survives the
+  `Cc`/`Cf` strip and splits a credential just as the raw character would.
+- **The SDK's redirect budget is invisible on a single response.** The hop
+  count travels in the request's extensions. The proxy's client pins
+  `max_redirects` to the constant that count is checked against.
+- **A same-host https→http hop must never be answered with "pass it as
+  --url".** That advice puts the credential on the wire in cleartext. Suggest
+  the https form instead.
+
+The follow decision itself asks the SDK's own `next_request_within_origin`
+(`_compat.sdk_redirect_follower`), so the two rules cannot drift. It has to
+rebuild the redirect target itself, because httpx runs response hooks *before*
+it sets `response.next_request`. The redirect tests are split by
+`SDK_FOLLOWS_REDIRECTS`: each SDK shape skips the other's, and CI runs both.
+
 Neither hook may raise: httpx re-raises whatever a response hook throws into the
 SDK task that made the request, which is the exact traceback path this design
 removes. Cancellation is the deliberate exception and must propagate.

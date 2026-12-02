@@ -1399,3 +1399,401 @@ async def test_a_compressed_error_body_is_refused_rather_than_decoded():
 
     assert delivered == [], "the body was read despite the refusal"
     assert "Content-Encoding" in snippet
+
+
+# ---------------------------------------------------------------------------
+# Redirects the SDK refuses to follow (mcp 1.30+, and 2.x after 2.0.0)
+#
+# These run on every installed SDK: the follow decision is injected through
+# ``_compat.sdk_redirect_follower``, so the proxy's plumbing is tested on its
+# own terms. The e2e file drives the real SDK predicate where one exists.
+# ---------------------------------------------------------------------------
+
+
+def _same_origin_same_method(response):
+    """A stand-in for the SDK's ``next_request_within_origin``: its three rules."""
+    sent, target = response.request, response.next_request
+    if target.method != sent.method:
+        return None
+    if target.url.userinfo and target.url.userinfo != sent.url.userinfo:
+        return None
+    if (sent.url.scheme, sent.url.host, sent.url.port) != (target.url.scheme, target.url.host, target.url.port):
+        return None
+    return target
+
+
+@pytest.fixture
+def sdk_follows_redirects(monkeypatch):
+    """Behave as an SDK that follows redirects itself."""
+    from uc_mcp_proxy import _compat
+
+    monkeypatch.setattr(_compat, "sdk_redirect_follower", _same_origin_same_method)
+
+
+@pytest.fixture
+def httpx_follows_redirects(monkeypatch):
+    """Behave as an SDK that leaves redirects to httpx."""
+    from uc_mcp_proxy import _compat
+
+    monkeypatch.setattr(_compat, "sdk_redirect_follower", None)
+
+
+def make_redirect(status, location, *, method="POST", role="request", headers=None, stream=None):
+    from uc_mcp_proxy.errors import _ROLE_KEY
+
+    request = httpx.Request(method, URL, headers=headers, extensions={_ROLE_KEY: role})
+    response_headers = {} if location is None else {"location": location}
+    if stream is not None:
+        return httpx.Response(status, request=request, headers=response_headers, stream=stream)
+    return httpx.Response(status, request=request, headers=response_headers)
+
+
+@pytest.mark.parametrize(
+    ("status", "method", "expected"),
+    [
+        (301, "POST", "GET"),
+        (302, "POST", "GET"),
+        (303, "POST", "GET"),
+        (307, "POST", "POST"),
+        (308, "POST", "POST"),
+        (302, "GET", "GET"),
+        (303, "HEAD", "HEAD"),
+        (301, "GET", "GET"),
+    ],
+)
+def test_redirect_target_mirrors_httpx_method_rewrites(status, method, expected):
+    """The target method matches what httpx would build -- the SDK's method rule reads it."""
+    from uc_mcp_proxy.errors import _redirect_target
+
+    target = _redirect_target(make_redirect(status, "/elsewhere", method=method))
+    assert target is not None
+    assert target.method == expected
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        ("/moved", "https://example.com/moved"),
+        ("https://other.example.net/mcp", "https://other.example.net/mcp"),
+        # A malformed "absolute" Location with no host keeps the request's host, as httpx does.
+        ("https:///mcp/", "https://example.com/mcp/"),
+    ],
+)
+def test_redirect_target_resolves_the_location_like_httpx(location, expected):
+    from uc_mcp_proxy.errors import _redirect_target
+
+    target = _redirect_target(make_redirect(302, location))
+    assert target is not None
+    assert str(target.url) == expected
+
+
+@pytest.mark.parametrize(("status", "location"), [(200, "/x"), (304, "/x"), (302, None)])
+def test_redirect_target_is_none_for_anything_but_a_redirect(status, location):
+    from uc_mcp_proxy.errors import _redirect_target
+
+    assert _redirect_target(make_redirect(status, location)) is None
+
+
+def test_unfollowed_redirect_is_none_when_httpx_follows(httpx_follows_redirects):
+    """On an SDK that leaves following to httpx, a 3xx is a hop, never an answer."""
+    from uc_mcp_proxy.errors import unfollowed_redirect
+
+    assert unfollowed_redirect(make_redirect(302, "https://elsewhere.example.net/")) is None
+
+
+def test_unfollowed_redirect_defers_to_the_sdk_predicate(sdk_follows_redirects):
+    from uc_mcp_proxy.errors import unfollowed_redirect
+
+    assert unfollowed_redirect(make_redirect(307, "/mcp/")) is None, "a followable redirect is a hop"
+    method_change = unfollowed_redirect(make_redirect(302, "/mcp/"))
+    assert method_change is not None
+    assert str(method_change.location) == "https://example.com/mcp/"
+    assert not method_change.exhausted
+    cross_origin = unfollowed_redirect(make_redirect(307, "https://elsewhere.example.net/"))
+    assert cross_origin is not None
+    assert str(cross_origin.location) == "https://elsewhere.example.net/"
+    assert unfollowed_redirect(make_redirect(200, None)) is None
+
+
+@pytest.mark.anyio
+async def test_redirect_is_ignored_when_httpx_follows(httpx_follows_redirects, capsys):
+    """The pre-1.30 behaviour is untouched: a 3xx is passed through silently."""
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(302, "https://elsewhere.example.net/"))
+
+    assert capsys.readouterr().err == ""
+    assert not reporter.diagnosed
+    assert not reporter.fatal.is_set()
+
+
+@pytest.mark.anyio
+async def test_followable_redirect_is_not_reported(sdk_follows_redirects, capsys):
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(307, "/mcp/"))
+
+    assert capsys.readouterr().err == ""
+    assert not reporter.diagnosed
+
+
+@pytest.mark.anyio
+async def test_unfollowed_request_redirect_is_diagnosed_and_fatal(sdk_follows_redirects, capsys):
+    """The case that otherwise escapes the SDK as an ``HTTPStatusError`` traceback (1.30)
+    or turns into a silent JSON-RPC error (2.x)."""
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(302, "/mcp/"))
+
+    err = capsys.readouterr().err
+    assert "redirected this request to https://example.com/mcp/" in err
+    assert "HTTP 302" in err
+    assert "307 or 308" in err, "a same-origin method change should explain the method rule"
+    assert URL in err
+    assert PROFILE in err
+    assert err.rstrip().endswith("Exiting.")
+    assert reporter.fatal.is_set()
+    assert reporter.fatal_message is not None
+    assert reporter.diagnosed
+
+
+@pytest.mark.anyio
+async def test_cross_origin_redirect_says_nothing_was_sent_there(sdk_follows_redirects, capsys):
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(302, "https://login.example.net/sso"))
+
+    err = capsys.readouterr().err
+    assert "https://login.example.net/sso" in err
+    assert "nothing was sent there" in err
+    assert "sign-in page" in err
+    assert "--url" in err
+
+
+@pytest.mark.anyio
+async def test_unfollowed_stream_redirect_is_not_fatal_and_says_no_retry(sdk_follows_redirects, capsys):
+    """The SDK gives up on a redirected GET stream at once, so the bounded-retry wording would be false."""
+    from uc_mcp_proxy.errors import ROLE_STREAM
+
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(302, "https://elsewhere.example.net/", method="GET", role=ROLE_STREAM))
+
+    err = capsys.readouterr().err
+    assert "redirected this request" in err
+    assert "keep running" in err
+    assert "does not retry" in err
+    assert "bounded number of times" not in err
+    assert not reporter.fatal.is_set()
+    assert reporter.last_message is not None
+
+
+@pytest.mark.anyio
+async def test_redirect_body_is_never_read(sdk_follows_redirects, capsys):
+    """Deciding a 3xx is an answer reads only status and headers; the body is irrelevant."""
+    touched: list[bool] = []
+
+    class _Tripwire(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            touched.append(True)
+            yield b"moved"
+
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(302, "/mcp/", stream=_Tripwire()))
+
+    assert "redirected this request" in capsys.readouterr().err
+    assert touched == []
+
+
+@pytest.mark.anyio
+async def test_redirect_location_is_scrubbed_before_it_is_printed(sdk_follows_redirects, capsys):
+    """The location is server-authored: credentials, query state and escapes stay out of stderr."""
+    secret = "dapi-live-credential-0123456789"
+    reporter = make_reporter()
+    location = f"https://user:pw@evil.example.net/{secret}/next?code=oauth-state#frag"
+    await reporter.on_response(
+        make_redirect(302, location, headers={"Authorization": f"Bearer {secret}"}),
+    )
+
+    err = capsys.readouterr().err
+    assert secret not in err
+    assert "<redacted>" in err
+    assert "user:pw" not in err
+    assert "oauth-state" not in err
+    assert "frag" not in err
+
+
+def test_unparseable_location_is_not_treated_as_a_redirect(sdk_follows_redirects):
+    """httpx rejects the same header itself; there is no location the proxy could report."""
+    from uc_mcp_proxy.errors import _redirect_target, unfollowed_redirect
+
+    response = make_redirect(302, "https://evil.example.net/\x1b[2J")
+    assert _redirect_target(response) is None
+    assert unfollowed_redirect(response) is None
+
+
+@pytest.mark.anyio
+async def test_redirect_location_is_capped(sdk_follows_redirects, capsys):
+    from uc_mcp_proxy.errors import _LOCATION_LIMIT
+
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(302, "/" + "a" * 5000))
+
+    headline = capsys.readouterr().err.splitlines()[0]
+    assert "a" * _LOCATION_LIMIT not in headline
+    assert "a" * (_LOCATION_LIMIT - 40) in headline
+
+
+@pytest.mark.anyio
+async def test_repeated_unfollowed_redirect_is_deduped(sdk_follows_redirects, capsys):
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(302, "/mcp/"))
+    await reporter.on_response(make_redirect(302, "/mcp/"))
+
+    assert capsys.readouterr().err.count("redirected this request") == 1
+
+
+def test_redirect_budget_is_counted_across_hops(sdk_follows_redirects):
+    """The SDK stops after ``max_redirects`` followable hops; no single response shows that."""
+    from uc_mcp_proxy.errors import _HOPS_KEY, MAX_REDIRECTS, unfollowed_redirect
+
+    response = make_redirect(307, "/mcp/")
+    for _ in range(MAX_REDIRECTS):
+        assert unfollowed_redirect(response) is None
+    assert response.request.extensions[_HOPS_KEY] == MAX_REDIRECTS
+    exhausted = unfollowed_redirect(response)
+    assert exhausted is not None
+    assert exhausted.exhausted
+
+
+def test_proxy_client_budget_matches_the_counted_one():
+    """The SDK's budget is ``client.max_redirects``; the proxy pins it to the constant it counts against."""
+    from uc_mcp_proxy import __main__ as main
+    from uc_mcp_proxy.errors import MAX_REDIRECTS
+
+    client = main._build_http_client(auth=httpx.Auth(), verify_ssl=True, reporter=make_reporter())
+    assert client.max_redirects == MAX_REDIRECTS
+
+
+@pytest.mark.anyio
+async def test_exhausted_budget_says_redirect_loop(sdk_follows_redirects, capsys):
+    from uc_mcp_proxy.errors import _HOPS_KEY, MAX_REDIRECTS
+
+    response = make_redirect(307, "/mcp/")
+    response.request.extensions[_HOPS_KEY] = MAX_REDIRECTS
+    reporter = make_reporter()
+    await reporter.on_response(response)
+
+    err = capsys.readouterr().err
+    assert "redirect loop" in err
+    assert reporter.fatal.is_set()
+
+
+@pytest.mark.anyio
+async def test_same_host_https_downgrade_never_suggests_an_http_url(sdk_follows_redirects, capsys):
+    """The TLS-terminating-proxy redirect: the advice must point at https, never at the cleartext location."""
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(307, "http://example.com/mcp/"))
+
+    err = capsys.readouterr().err
+    assert "downgrade" in err
+    assert "--url https://example.com/mcp/" in err
+    assert "--url http://" not in err
+    assert "sign-in page" not in err, "a downgrade is not a credential problem"
+
+
+@pytest.mark.anyio
+async def test_foreign_host_https_downgrade_offers_no_url(sdk_follows_redirects, capsys):
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(307, "http://elsewhere.example.net/mcp"))
+
+    err = capsys.readouterr().err
+    assert "downgrade" in err
+    assert "--url http" not in err
+    assert "--url https" not in err
+
+
+@pytest.mark.anyio
+async def test_userinfo_refusal_is_not_explained_as_a_method_rule(sdk_follows_redirects, capsys):
+    reporter = make_reporter()
+    await reporter.on_response(make_redirect(307, "https://user:pw@example.com/mcp/"))
+
+    err = capsys.readouterr().err
+    assert "embeds its own credentials" in err
+    assert "307 or 308" not in err
+    assert "user:pw" not in err
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("separator", ["%E2%80%8B", "%00", "%C2%AD", "%1B"])
+async def test_percent_encoded_padding_cannot_hide_a_secret_in_the_location(sdk_follows_redirects, capsys, separator):
+    """``httpx.URL`` percent-encodes; scrubbing the encoded form lets ``%E2%80%8B`` split a credential.
+
+    The location is printed decoded, so the strip-then-redact order sees the
+    real characters -- the same padding attack ``scrub_body`` already handles in
+    a body, walked in through URL encoding instead.
+    """
+    secret = "dapi0123456789abcdef"
+    padded = secret[:8] + separator + secret[8:]
+    reporter = make_reporter()
+    await reporter.on_response(
+        make_redirect(302, f"https://evil.example.net/{padded}/x", headers={"Authorization": f"Bearer {secret}"})
+    )
+
+    err = capsys.readouterr().err
+    assert secret not in err
+    assert secret[8:] not in err, "the tail of the credential survived the redaction"
+    assert "<redacted>" in err
+
+
+@pytest.mark.anyio
+async def test_redirect_target_matches_what_httpx_actually_builds():
+    """Differential: ``_redirect_target`` against the ``next_request`` httpx itself attaches.
+
+    A hand-maintained mirror of httpx internals is only as good as its last
+    comparison; this one runs on whichever httpx the installed SDK uses.
+    """
+    from uc_mcp_proxy.errors import _redirect_target
+
+    bases = ["https://example.com/mcp", "https://example.com:8443/a/b?q=1", "https://u:p@example.com/mcp#frag"]
+    locations = [
+        "/moved",
+        "moved",
+        "../up",
+        "//other.example.net/x",
+        "https://other.example.net/mcp",
+        "http://example.com/mcp/",
+        "HTTPS://EXAMPLE.COM:443/mcp/",
+        "https:///nohost",
+        "?only=query",
+        "#frag2",
+        "https://user:pw@example.com/mcp/",
+    ]
+    cases = [(301, "POST"), (302, "POST"), (303, "POST"), (307, "POST"), (308, "POST"), (302, "GET"), (303, "HEAD")]
+
+    for base in bases:
+        for location in locations:
+            for status, method in cases:
+                transport = httpx.MockTransport(
+                    lambda req, s=status, loc=location: httpx.Response(s, headers={"location": loc})
+                )
+                async with httpx.AsyncClient(transport=transport) as client:
+                    response = await client.request(method, base, follow_redirects=False)
+                expected = response.next_request
+                ours = _redirect_target(response)
+                assert expected is not None and ours is not None, (base, location, status)
+                assert (ours.method, str(ours.url)) == (expected.method, str(expected.url)), (base, location, status)
+
+
+def test_sdk_redirect_warning_is_filtered_but_others_are_not(caplog):
+    """The SDK's unscrubbed "not followed" warning is dropped; its other warnings still reach the user."""
+    import logging
+
+    from uc_mcp_proxy.errors import SDK_TRANSPORT_LOGGER, silence_sdk_redirect_warnings
+
+    silence_sdk_redirect_warnings()
+    silence_sdk_redirect_warnings()  # idempotent
+    logger = logging.getLogger(SDK_TRANSPORT_LOGGER)
+    assert len([f for f in logger.filters if type(f).__name__ == "_UnfollowedRedirectLogFilter"]) == 1
+
+    with caplog.at_level(logging.WARNING, logger=SDK_TRANSPORT_LOGGER):
+        logger.warning("GET stream not opened: Redirect to https://evil.example.net/dapi-secret not followed")
+        logger.warning("Session termination failed: 500")
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages == ["Session termination failed: 500"]
