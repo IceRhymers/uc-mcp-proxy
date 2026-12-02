@@ -904,6 +904,18 @@ def is_only_diagnosed_errors(exc: BaseException) -> bool:
     ``ProxyFatalError`` the proxy raised *after* reporting it. Keeps the same
     positive, non-empty match, so a bare ``CancelledError`` still answers False
     and Ctrl-C is never reported as a credential rejection.
+
+    ``anyio.ClosedResourceError`` is accepted as the SDK's teardown echo of a
+    failure already diagnosed, never as a diagnosis of its own -- the caller
+    only asks once ``diagnosed`` is true. Since anyio 4.16 closing a send
+    stream wakes a sender blocked on it with that error, where it used to wait
+    to be cancelled. mcp 2.x answers a failed POST by sending a JSON-RPC error
+    into its read stream, which nobody reads once the proxy has stopped, and
+    its ``post_writer`` closes that stream on the way out -- so the in-flight
+    POST task raises out of the SDK's task group. A clean shutdown with a
+    request in flight does not reach it: there the task is cancelled first.
     """
     leaves = _leaves(exc)
-    return bool(leaves) and all(isinstance(leaf, (httpx.HTTPStatusError, ProxyFatalError)) for leaf in leaves)
+    return bool(leaves) and all(
+        isinstance(leaf, (httpx.HTTPStatusError, ProxyFatalError, anyio.ClosedResourceError)) for leaf in leaves
+    )

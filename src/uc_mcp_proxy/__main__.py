@@ -709,6 +709,10 @@ async def run(
         # ``(role, status)`` and only the response hook can fill it, so a
         # proxy-side failure -- an exchange the workspace refused -- would leave
         # it empty and re-raise here as the traceback this module removed.
+        #
+        # The leaves may also be the SDK's ``ClosedResourceError`` teardown echo
+        # of that same failure (mcp 2.x on anyio >= 4.16); see
+        # ``is_only_diagnosed_errors``.
         if not reporter.diagnosed or not is_only_diagnosed_errors(exc):
             raise
         reporter.fatal_message = reporter.fatal_message or reporter.last_message
