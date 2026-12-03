@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.1](https://github.com/IceRhymers/uc-mcp-proxy/compare/v0.6.0...v0.6.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* diagnose redirects the MCP SDK refuses to follow ([9c25230](https://github.com/IceRhymers/uc-mcp-proxy/commit/9c25230625e7dfde2490eb99af49ed4951bec57a))
+* harden meta injection, meta CLI validation, and stream teardown ([18661cb](https://github.com/IceRhymers/uc-mcp-proxy/commit/18661cbbe9bf7a991fd2011b1ff65171a75143f0))
+* harden meta injection, meta CLI validation, and stream teardown ([90abc27](https://github.com/IceRhymers/uc-mcp-proxy/commit/90abc2711e4175e775962db65163ee12a37d9361))
+* tolerate the SDK's ClosedResourceError teardown echo after a diagnosis ([24d4966](https://github.com/IceRhymers/uc-mcp-proxy/commit/24d4966c9b98664ab9a54ab5be7bc03f0bceffa6))
+
 ## [0.6.0](https://github.com/IceRhymers/uc-mcp-proxy/compare/v0.5.1...v0.6.0) (2026-08-01)
 
 
